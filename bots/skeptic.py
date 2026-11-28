@@ -1,123 +1,124 @@
-import os, json, time, datetime
+import json, time
 from urllib.parse import urlparse
-import requests
-import firebase_admin
-from firebase_admin import credentials, firestore
+from common import now, ask_json, tavily, firestore_client, GeminiBusy
 
-MODEL = "gemini-flash-latest"
-MAX_ITEMS = 30     # quotes challenged per run
-SITE_CHARS = 4000  # homepage text sent to Gemini
-TAVILY = {"Authorization": "Bearer " + os.environ.get("TAVILY_API_KEY", "")}
-GEMINI = {"x-goog-api-key": os.environ.get("GEMINI_API_KEY", "")}
-VERDICTS = {"keep", "downgrade", "reject"}
-
-
-def now():
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def post(url, headers, body, tries=4):
-    time.sleep(4)
-    for i in range(tries):
-        try:
-            r = requests.post(url, headers=headers, json=body, timeout=150)
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-            if i < tries - 1:
-                time.sleep(15 * (i + 1))
-                continue
-            raise
-        if r.status_code in (429, 500, 503) and i < tries - 1:
-            time.sleep(15 * (i + 1))
-            continue
-        r.raise_for_status()
-        return r.json()
+BATCH = 6          # quotes challenged per Gemini call
+MAX_ITEMS = 36     # quotes challenged per run
+SITE_CHARS = 1500  # homepage text kept per website
+BUDGET = 12 * 60   # stop cleanly after 12 minutes
 
 
 def domain_of(url):
     return urlparse(url).netloc.lower().replace("www.", "")
 
 
-def site_text(domain):
-    try:
-        d = post("https://api.tavily.com/extract", TAVILY,
-                 {"urls": ["https://" + domain]})
-        res = d.get("results", [])
-        if res:
-            return " ".join(res[0].get("raw_content", "").split())[:SITE_CHARS]
-    except Exception as e:
-        print("Could not read", domain, type(e).__name__)
-    return ""
+def read_sites(domains):
+    """Read each website's homepage once (a few sites per Tavily call)."""
+    texts = {}
+    domains = sorted(d for d in domains if d)
+    for i in range(0, len(domains), 8):
+        chunk = domains[i:i + 8]
+        try:
+            d = tavily("extract", {"urls": ["https://" + x for x in chunk]})
+        except Exception as e:
+            print("Could not read some sites:", type(e).__name__)
+            continue
+        for res in d.get("results", []):
+            dom = domain_of(res.get("url", ""))
+            txt = " ".join(res.get("raw_content", "").split())[:SITE_CHARS]
+            if dom and txt:
+                texts[dom] = txt
+    print("Homepages read:", len(texts), "of", len(domains))
+    return texts
 
 
-def challenge(item, site):
+def judge(batch, sites, deadline):
+    doms, items = {}, []
+    for b in batch:
+        dom = domain_of(b["url"])
+        doms[dom] = sites.get(dom, "(unavailable)")
+        items.append({"id": b["id"], "domain": dom, "topic": b["topic"],
+                      "claim": b["claim"], "quote": b["quote"]})
     prompt = (
-        "You are a skeptical fact-checker. Challenge this piece of evidence.\n"
-        "TOPIC: " + item["topic"] + "\n"
-        "CLAIM: " + item["claim"] + "\n"
-        "QUOTE: " + item["quote"] + "\n"
-        "URL: " + item["url"] + "\n"
-        "SITE HOMEPAGE TEXT: " + (site or "(unavailable - do not guess)") + "\n\n"
-        "Use ONLY the homepage text for facts about the site. Decide:\n"
-        "- conflict_of_interest: true only if the homepage clearly shows the "
-        "site sells a product or service that this quote promotes.\n"
-        "- overreach: true if the claim goes beyond what the quote says.\n"
-        "- verdict: 'keep' if reliable and on topic, 'downgrade' if usable "
-        "only with caution, 'reject' if it should not be trusted.\n"
-        "- concern: one short sentence giving your main doubt.\n"
-        'Reply only as JSON: {"conflict_of_interest":false,"overreach":false,'
-        '"verdict":"keep","concern":"..."}'
+        "You are a skeptical fact-checker. For each item decide two things, "
+        "using ONLY the item and the homepage text of its domain.\n"
+        "- conflict_of_interest: true only if the homepage text clearly shows "
+        "the site sells a product or service that the quote promotes. If the "
+        "homepage is '(unavailable)', answer false. Never guess.\n"
+        "- overreach: true if the claim says more than the quote proves.\n"
+        "- concern: one short sentence with your main doubt.\n"
+        'Reply only as JSON: [{"id":"...","conflict_of_interest":false,'
+        '"overreach":false,"concern":"..."}]\n\n'
+        "HOMEPAGES:\n" + json.dumps(doms) + "\n\nITEMS:\n" + json.dumps(items)
     )
-    d = post("https://generativelanguage.googleapis.com/v1beta/models/"
-             + MODEL + ":generateContent", GEMINI,
-             {"contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"responseMimeType": "application/json"}})
-    return json.loads(d["candidates"][0]["content"]["parts"][0]["text"])
+    r = ask_json(prompt, deadline)
+    return r if isinstance(r, list) else []
+
+
+def verdict_for(conflict, overreach, analysis):
+    try:
+        rel = int(analysis.get("relevance", 5))
+    except (TypeError, ValueError):
+        rel = 5
+    sup = analysis.get("support", "partial")
+    if rel <= 2 or (conflict and overreach):
+        return "reject"
+    if conflict or overreach or sup != "supported" or rel < 5:
+        return "downgrade"
+    return "keep"
 
 
 def main():
-    db = firestore.client()
+    deadline = time.time() + BUDGET
+    db = firestore_client()
     todo = []
-    for doc in db.collection("evidence").limit(300).stream():
+    for doc in db.collection("evidence").limit(500).stream():
         data = doc.to_dict()
         if "analysis" in data and "skeptic" not in data:
             data["id"] = doc.id
             todo.append(data)
     todo = todo[:MAX_ITEMS]
-    cache = {}
+    print("To challenge:", len(todo))
+    if not todo:
+        print("Nothing to do.")
+    sites = read_sites({domain_of(t["url"]) for t in todo}) if todo else {}
+    by_id = {t["id"]: t for t in todo}
     done = skipped = fails = 0
-    for item in todo:
-        dom = domain_of(item["url"])
-        if dom not in cache:
-            cache[dom] = site_text(dom)
-        site = cache[dom]
+    for i in range(0, len(todo), BATCH):
+        batch = todo[i:i + BATCH]
         try:
-            r = challenge(item, site)
+            results = judge(batch, sites, deadline)
             fails = 0
-        except Exception as e:
-            print("Skipped one:", type(e).__name__,
-                  getattr(getattr(e, "response", None), "status_code", ""))
-            skipped += 1
+        except GeminiBusy as e:
             fails += 1
-            if fails >= 5:
-                print("Stopping early: 5 failures in a row (Gemini slow or refusing).")
+            skipped += len(batch)
+            print("Skipped a batch - Gemini:", e)
+            if fails >= 2:
+                skipped += max(0, len(todo) - i - BATCH)
+                print("Stopping: Gemini is not answering. Run again later.")
                 break
             continue
-        verdict = r.get("verdict") if r.get("verdict") in VERDICTS else "downgrade"
-        db.collection("evidence").document(item["id"]).update({
-            "skeptic": {
-                "verdict": verdict,
-                "conflict_of_interest": bool(r.get("conflict_of_interest")),
-                "overreach": bool(r.get("overreach")),
-                "site_checked": bool(site),
-                "concern": str(r.get("concern", ""))[:300]},
-            "skeptic_at": now()})
-        done += 1
+        for r in results:
+            if not isinstance(r, dict) or r.get("id") not in by_id:
+                continue
+            item = by_id[r["id"]]
+            conflict = bool(r.get("conflict_of_interest"))
+            overreach = bool(r.get("overreach"))
+            verdict = verdict_for(conflict, overreach, item.get("analysis", {}))
+            db.collection("evidence").document(r["id"]).update({
+                "skeptic": {
+                    "verdict": verdict,
+                    "conflict_of_interest": conflict,
+                    "overreach": overreach,
+                    "site_checked": domain_of(item["url"]) in sites,
+                    "concern": str(r.get("concern", ""))[:300]},
+                "skeptic_at": now()})
+            done += 1
+        print("Batch done. Total so far:", done)
     db.collection("bot_runs").add({
         "bot": "skeptic", "challenged": done, "skipped": skipped, "at": now()})
     print("Challenged", done, "quotes. Skipped", skipped, ".")
 
 
 if __name__ == "__main__":
-    cred = credentials.Certificate(json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT"]))
-    firebase_admin.initialize_app(cred)
     main()
