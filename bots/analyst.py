@@ -1,31 +1,14 @@
-import os, json, time, datetime
-import requests
-import firebase_admin
-from firebase_admin import credentials, firestore
+import json, time
+from common import now, ask_json, firestore_client, GeminiBusy
 
-MODEL = "gemini-flash-latest"
 BATCH = 8          # quotes judged per Gemini call
-MAX_ITEMS = 40     # quotes judged per run
-GEMINI = {"x-goog-api-key": os.environ.get("GEMINI_API_KEY", "")}
+MAX_ITEMS = 48     # quotes judged per run
+BUDGET = 11 * 60   # stop cleanly after 11 minutes
 SUPPORT = {"supported", "partial", "unsupported"}
 SOURCES = {"neutral", "promotional", "forum", "news", "official", "unknown"}
 
 
-def now():
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def post(url, headers, body, tries=3):
-    for i in range(tries):
-        r = requests.post(url, headers=headers, json=body, timeout=90)
-        if r.status_code in (429, 500, 503) and i < tries - 1:
-            time.sleep(10 * (i + 1))
-            continue
-        r.raise_for_status()
-        return r.json()
-
-
-def judge(batch):
+def judge(batch, deadline):
     items = [{"id": b["id"], "topic": b["topic"], "claim": b["claim"],
               "quote": b["quote"], "url": b["url"]} for b in batch]
     prompt = (
@@ -43,35 +26,39 @@ def judge(batch):
         'Reply only as JSON: [{"id":"...","relevance":0,"support":"...",'
         '"source_type":"...","note":"..."}]\n\nITEMS:\n' + json.dumps(items)
     )
-    d = post("https://generativelanguage.googleapis.com/v1beta/models/"
-             + MODEL + ":generateContent", GEMINI,
-             {"contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"responseMimeType": "application/json"}})
-    return json.loads(d["candidates"][0]["content"]["parts"][0]["text"])
+    r = ask_json(prompt, deadline)
+    return r if isinstance(r, list) else []
 
 
 def main():
-    db = firestore.client()
+    deadline = time.time() + BUDGET
+    db = firestore_client()
     todo = []
-    for doc in db.collection("evidence").limit(300).stream():
+    for doc in db.collection("evidence").limit(500).stream():
         data = doc.to_dict()
         if "analysis" not in data:
             data["id"] = doc.id
             todo.append(data)
     todo = todo[:MAX_ITEMS]
-    done = skipped = 0
+    print("To analyze:", len(todo))
+    done = skipped = fails = 0
     for i in range(0, len(todo), BATCH):
         batch = todo[i:i + BATCH]
         ids = {b["id"] for b in batch}
         try:
-            results = judge(batch)
-        except Exception as e:
-            print("Skipped a batch:", type(e).__name__,
-                  getattr(getattr(e, "response", None), "status_code", ""))
+            results = judge(batch, deadline)
+            fails = 0
+        except GeminiBusy as e:
+            fails += 1
             skipped += len(batch)
+            print("Skipped a batch - Gemini:", e)
+            if fails >= 2:
+                skipped += max(0, len(todo) - i - BATCH)
+                print("Stopping: Gemini is not answering. Run again later.")
+                break
             continue
         for r in results:
-            if r.get("id") not in ids:
+            if not isinstance(r, dict) or r.get("id") not in ids:
                 continue
             try:
                 rel = max(0, min(10, int(r.get("relevance", 0))))
@@ -85,12 +72,11 @@ def main():
                              "note": str(r.get("note", ""))[:300]},
                 "analyzed_at": now()})
             done += 1
+        print("Batch done. Total so far:", done)
     db.collection("bot_runs").add({
         "bot": "analyst", "analyzed": done, "skipped": skipped, "at": now()})
     print("Analyzed", done, "quotes. Skipped", skipped, ".")
 
 
 if __name__ == "__main__":
-    cred = credentials.Certificate(json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT"]))
-    firebase_admin.initialize_app(cred)
     main()
