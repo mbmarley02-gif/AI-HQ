@@ -41,17 +41,18 @@ def build_topics(rows):
 
 
 def summarize(topics, deadline):
-    findings = [{"topic": t["topic"], "claim": f["claim"], "verdict": f["verdict"],
+    findings = [{"topic": t["topic"], "claim": f["claim"], "strength": "solid" if f["verdict"] == "keep" else "shaky",
                  "doubt": f["concern"], "url": f["url"]}
                 for t in topics for f in t["top"]]
     if not findings:
         return None
     prompt = (
-        "You are the manager of a small research team. Write a plain-English "
-        "brief (max 120 words) for a busy business owner from the findings "
-        "below. Use ONLY these findings: add no numbers or facts that are "
-        "not in them. Say what looks solid ('keep') and what is shaky "
-        "('downgrade'), and name the main doubts.\n"
+        "You are the manager of a small research team writing a short report "
+        "to the business owner. Write 3 to 5 plain sentences (max 120 words) "
+        "about what the team found, grouped by topic. Say what looks solid, "
+        "what is shaky and why. Use ONLY the findings below: add no numbers "
+        "or facts that are not in them. Describe findings; never give "
+        "instructions and never use the words 'keep' or 'downgrade'.\n"
         'Reply only as JSON: {"summary": "..."}\n\nFINDINGS:\n'
         + __import__("json").dumps(findings))
     r = ask_json(prompt, deadline)

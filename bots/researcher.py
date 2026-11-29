@@ -1,10 +1,13 @@
 import os, time, hashlib, re
+from urllib.parse import urlparse
 from common import now, ask_json, tavily, firestore_client, GeminiBusy
 
 TOPIC = os.environ.get("TOPIC", "").strip()
 MAX_SOURCES = 5      # pages read per run
 MAX_CHARS = 10000    # text per page sent to Gemini
 BUDGET = 7 * 60      # stop cleanly after 7 minutes
+LOW_TRUST = {"youtube.com", "youtu.be", "tiktok.com", "instagram.com",
+             "facebook.com", "x.com", "twitter.com", "pinterest.com", "quora.com"}
 
 
 def norm(t):
@@ -15,7 +18,8 @@ def norm(t):
 
 def find_pages(topic):
     d = tavily("search", {"query": topic, "max_results": MAX_SOURCES})
-    urls = [x["url"] for x in d.get("results", [])]
+    urls = [x["url"] for x in d.get("results", [])
+            if urlparse(x["url"]).netloc.lower().replace("www.", "") not in LOW_TRUST]
     if not urls:
         return []
     d = tavily("extract", {"urls": urls})
